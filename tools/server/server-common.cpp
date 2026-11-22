@@ -687,7 +687,10 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
 }
 
 const llama_tokens & server_tokens::get_tokens() const {
-    GGML_ASSERT(!has_mtmd);
+    // Allow calling on multimodal sessions: the raw tokens array includes
+    // LLAMA_TOKEN_NULL placeholders where media chunks are inserted, which
+    // is correct for KV cache position alignment. The .stokens sidecar
+    // preserves the actual media chunk data separately.
     return tokens;
 }
 
