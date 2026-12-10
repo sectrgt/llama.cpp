@@ -2215,41 +2215,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
-    // full-tensor prefetch of offloaded MUL_MAT_ID weights (GGML_SCHED_PREFETCH_EXPERTS)
-    // with a large batch virtually every expert is used, so instead of waiting for the
-    // routing ids, upload the full tensor through the prefetch backend and let the copy
-    // overlap compute of the previous split
-    if (sched->prefetch_experts && !sched->callback_eval && *split_prefetch_slot == -1 && split->graph.n_nodes > 0) {
-        ggml_tensor * node = split->graph.nodes[0];
-        if (ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-            ggml_backend_buffer_is_host(input->buffer) &&
-            node->op == GGML_OP_MUL_MAT_ID && node->src[0] == input_cpy) {
-            const ggml_tensor * ids = node->src[2];
-            const int64_t n_expert = input->ne[2];
-            if (ids->ne[0]*ids->ne[1] >= 2*n_expert &&
-                ggml_backend_sched_prefetch_init(sched, split_backend, ggml_nbytes(input))) {
-                const int slot = sched->prefetch_cur;
-                sched->prefetch_cur = (sched->prefetch_cur + 1) % sched->prefetch_n_slots;
-                // wait for the previous user of this slot to finish computing
-                if (sched->prefetch_used[slot]) {
-                    ggml_backend_event_wait(sched->prefetch_backend, sched->prefetch_free[slot]);
-                }
-                // point the staging copy at the slot only for the duration of
-                // this split, so a fallback to the regular path on a later
-                // eval can never see a dangling slot pointer
-                *prefetch_input_cpy    = input_cpy;
-                *prefetch_saved_buffer = input_cpy->buffer;
-                *prefetch_saved_data   = input_cpy->data;
-                input_cpy->buffer = sched->prefetch_slots[slot];
-                input_cpy->data   = ggml_backend_buffer_get_base(sched->prefetch_slots[slot]);
-                ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
-                ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
-                ggml_backend_event_wait(split_backend, sched->prefetch_ready[slot]);
-                *split_prefetch_slot = slot;
-                return;
-            }
-        }
-    }
+    // (Expert prefetch intercept has been moved to ggml_backend_sched_try_prefetch_expert,
+    //  called from the host-weight copy loop in ggml_backend_sched_compute_splits.)
 
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -2428,6 +2395,68 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_ba
     return true;
 }
 
+// full-tensor prefetch of offloaded MUL_MAT_ID weights (GGML_SCHED_PREFETCH_EXPERTS)
+// With a large batch virtually every expert is used, so instead of waiting for the
+// routing ids, upload the full tensor through the prefetch backend and let the copy
+// overlap compute of the previous split.
+// Returns true if the expert was prefetched (caller must skip copy_input for this tensor
+// and do the post-compute restore). Returns false if the regular copy path should be used.
+static bool ggml_backend_sched_try_prefetch_expert(
+        ggml_backend_sched_t sched,
+        struct ggml_backend_sched_split * split,
+        struct ggml_tensor * input,
+        int                   & split_prefetch_slot,
+        ggml_tensor *         & prefetch_input_cpy,
+        ggml_backend_buffer_t & prefetch_saved_buffer,
+        void *                & prefetch_saved_data) {
+    if (!sched->prefetch_experts || sched->callback_eval || split_prefetch_slot != -1 || split->graph.n_nodes == 0) {
+        return false;
+    }
+
+    const int split_backend_id = split->backend_id;
+    ggml_backend_t split_backend = sched->backends[split_backend_id];
+    struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+
+    ggml_tensor * node = split->graph.nodes[0];
+    if (ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        !ggml_backend_buffer_is_host(input->buffer) ||
+        node->op != GGML_OP_MUL_MAT_ID || node->src[0] != input_cpy) {
+        return false;
+    }
+
+    const ggml_tensor * ids = node->src[2];
+    const int64_t n_expert = input->ne[2];
+    if (ids->ne[0] * ids->ne[1] < 2 * n_expert) {
+        return false;
+    }
+
+    if (!ggml_backend_sched_prefetch_init(sched, split_backend, ggml_nbytes(input))) {
+        return false;
+    }
+
+    const int slot = sched->prefetch_cur;
+    sched->prefetch_cur = (sched->prefetch_cur + 1) % sched->prefetch_n_slots;
+
+    // wait for the previous user of this slot to finish computing
+    if (sched->prefetch_used[slot]) {
+        ggml_backend_event_wait(sched->prefetch_backend, sched->prefetch_free[slot]);
+    }
+
+    // point the staging copy at the slot only for the duration of
+    // this split, so a fallback to the regular path on a later
+    // eval can never see a dangling slot pointer
+    prefetch_input_cpy    = input_cpy;
+    prefetch_saved_buffer = input_cpy->buffer;
+    prefetch_saved_data   = input_cpy->data;
+    input_cpy->buffer = sched->prefetch_slots[slot];
+    input_cpy->data   = ggml_backend_buffer_get_base(sched->prefetch_slots[slot]);
+    ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+    ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
+    ggml_backend_event_wait(split_backend, sched->prefetch_ready[slot]);
+    split_prefetch_slot = slot;
+    return true;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2456,7 +2485,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         ggml_tensor * prefetch_input_cpy = NULL;
         ggml_backend_buffer_t prefetch_saved_buffer = NULL;
         void * prefetch_saved_data = NULL;
-        (void)split_prefetch_slot; (void)prefetch_input_cpy; (void)prefetch_saved_buffer; (void)prefetch_saved_data; // suppress unused warnings when prefetch is off
 
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2475,11 +2503,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                // expert prefetch: intercept host-weight copies to upload full tensors via prefetch backend
-                if (sched->prefetch_experts && !sched->callback_eval && split_prefetch_slot == -1 && split->graph.n_nodes > 0) {
-                    // TODO: expert prefetch integration with upstream's simplified copy_input
-                    // For now, the prefetch slot tracking is handled via local variables declared above
-                    // and the post-compute restore block below.
+                // expert prefetch: try to upload the full expert tensor via the prefetch backend
+                // before falling back to the regular copy path
+                if (ggml_backend_sched_try_prefetch_expert(sched, split, input,
+                        split_prefetch_slot, prefetch_input_cpy,
+                        prefetch_saved_buffer, prefetch_saved_data)) {
+                    continue; // expert was prefetched, skip regular copy
                 }
                 ggml_backend_sched_copy_input(sched, split, input);
             }
